@@ -11,7 +11,7 @@ from werkzeug.security import generate_password_hash
 import app as routes
 import session_tokens
 from base import Base
-from models import Dicom, LoginSession, User
+from models import Dicom, DicomFile, LoginSession, User
 
 
 @pytest.fixture
@@ -39,6 +39,10 @@ def session_db(monkeypatch, tmp_path):
         db.flush()
         db.add_all([Dicom(upload_id="owned", user_id=1),
                     Dicom(upload_id="foreign", user_id=2)])
+        db.add_all([
+            DicomFile(upload_id="owned", filename="slice.dcm", file_data=b"owned"),
+            DicomFile(upload_id="foreign", filename="slice.dcm", file_data=b"foreign"),
+        ])
     for upload_id in ("owned", "foreign"):
         (tmp_path / upload_id).mkdir()
     monkeypatch.setattr(routes, "connect", connect)

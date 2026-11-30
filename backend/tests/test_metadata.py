@@ -5,6 +5,7 @@ pydicom.dcmread is mocked; tmp_path only needs a placeholder .dcm file present.
 from unittest.mock import patch, MagicMock
 
 import numpy as np
+from models import DicomFile
 
 
 def test_metadata_invalid_upload_id(authenticated_client):
@@ -15,6 +16,7 @@ def test_metadata_invalid_upload_id(authenticated_client):
 
 
 def test_metadata_upload_not_found(authenticated_client, tmp_path):
+    authenticated_client.test_db.query.return_value.filter_by.return_value.order_by.return_value.all.return_value = []
     with patch("app.UPLOAD_FOLDER", str(tmp_path)):
         response = authenticated_client.get("/api/render_dicom/missing-id/metadata")
 
@@ -23,14 +25,13 @@ def test_metadata_upload_not_found(authenticated_client, tmp_path):
 
 
 def test_metadata_no_dcm_files(authenticated_client, tmp_path):
-    upload_id = "empty-series"
-    (tmp_path / upload_id).mkdir()
+    authenticated_client.test_db.query.return_value.filter_by.return_value.order_by.return_value.all.return_value = []
 
     with patch("app.UPLOAD_FOLDER", str(tmp_path)):
-        response = authenticated_client.get(f"/api/render_dicom/{upload_id}/metadata")
+        response = authenticated_client.get("/api/render_dicom/empty-series/metadata")
 
     assert response.status_code == 404
-    assert response.get_json()["error"] == "No DICOM files found"
+    assert response.get_json()["error"] == "Upload ID not found"
 
 
 def _mock_dataset():
@@ -62,9 +63,9 @@ def _mock_dataset():
 @patch("app.pydicom.dcmread")
 def test_metadata_success(mock_dcmread, authenticated_client, tmp_path):
     upload_id = "meta-ok"
-    dicom_dir = tmp_path / upload_id
-    dicom_dir.mkdir()
-    (dicom_dir / "slice.dcm").write_bytes(b"fake")
+    authenticated_client.test_db.query.return_value.filter_by.return_value.order_by.return_value.all.return_value = [
+        DicomFile(upload_id=upload_id, filename="slice.dcm", file_data=b"fake")
+    ]
 
     mock_dcmread.return_value = _mock_dataset()
 
@@ -82,9 +83,9 @@ def test_metadata_success(mock_dcmread, authenticated_client, tmp_path):
 @patch("app.pydicom.dcmread", side_effect=RuntimeError("bad dicom"))
 def test_metadata_error(mock_dcmread, authenticated_client, tmp_path):
     upload_id = "meta-err"
-    dicom_dir = tmp_path / upload_id
-    dicom_dir.mkdir()
-    (dicom_dir / "slice.dcm").write_bytes(b"fake")
+    authenticated_client.test_db.query.return_value.filter_by.return_value.order_by.return_value.all.return_value = [
+        DicomFile(upload_id=upload_id, filename="slice.dcm", file_data=b"fake")
+    ]
 
     with patch("app.UPLOAD_FOLDER", str(tmp_path)):
         response = authenticated_client.get(f"/api/render_dicom/{upload_id}/metadata")

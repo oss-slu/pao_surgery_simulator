@@ -1,6 +1,9 @@
 import os
 import json
 import math
+import tempfile
+import zipfile
+from io import BytesIO
 from functools import wraps
 from types import SimpleNamespace
 import uuid
@@ -12,12 +15,12 @@ from PIL import Image
 from werkzeug.utils import secure_filename 
 from werkzeug.security import generate_password_hash, check_password_hash
 
-from flask import Flask, request, jsonify, send_file, send_from_directory, g
+from flask import Flask, request, jsonify, send_file, g
 from flask_cors import CORS
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from db import connect, initialize_db
-from models import User, Dicom, Label, ScanHistory
+from models import User, Dicom, DicomFile, Label, ScanHistory
 from session_tokens import create_session, validate_session, renew_session, revoke_session, SessionAuthenticationError
 from dotenv import load_dotenv
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
@@ -54,7 +57,6 @@ else:
     print("\n Database ready\n")
 
 UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), 'uploads')
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 def _request_session_token():
     data = request.get_json(silent=True)
@@ -145,6 +147,29 @@ def read_patient_name(file_paths):
             # Missing or unreadable metadata must not fail a successful upload.
             continue
     return "patient_name"
+
+def read_patient_name_from_bytes(file_data):
+    """Read the first available patient name from database-backed DICOM bytes."""
+    for data in file_data:
+        try:
+            dataset = pydicom.dcmread(
+                BytesIO(data), stop_before_pixels=True, specific_tags=["PatientName"]
+            )
+            raw_name = str(getattr(dataset, "PatientName", "") or "")
+            patient_name = " ".join(raw_name.replace("^", " ").split())
+            if patient_name:
+                return patient_name[:255]
+        except Exception:
+            continue
+    return "patient_name"
+
+def materialize_dicom_files(file_records):
+    """Write database-backed DICOM bytes to a temporary directory for pydicom/VTK."""
+    temp_dir = tempfile.TemporaryDirectory()
+    for record in file_records:
+        with open(os.path.join(temp_dir.name, record.filename), "wb") as output:
+            output.write(record.file_data)
+    return temp_dir
 
 @app.route("/api/signup", methods=["POST"])
 def user_signup():
@@ -529,31 +554,18 @@ def list_user_scans(user_id):
                 .all()
             )
             scans = []
-            base_uploads = os.path.realpath(UPLOAD_FOLDER)
             for upload in uploads:
-                upload_path = os.path.realpath(
-                    os.path.join(base_uploads, upload.upload_id)
+                file_records = (
+                    db.query(DicomFile)
+                    .filter_by(upload_id=upload.upload_id)
+                    .order_by(DicomFile.filename.asc())
+                    .all()
                 )
-                if (
-                    upload.upload_id != secure_filename(upload.upload_id)
-                    or os.path.commonpath([base_uploads, upload_path]) != base_uploads
-                    or upload_path == base_uploads
-                ):
-                    raise ValueError("Invalid stored upload path")
-
-                try:
-                    with os.scandir(upload_path) as entries:
-                        files = sorted(
-                            entry.name for entry in entries
-                            if entry.is_file(follow_symlinks=False)
-                            and allowed_file(entry.name)
-                        )
-                except FileNotFoundError:
-                    files = []
+                files = [record.filename for record in file_records]
 
                 if upload.patient_name is None:
-                    patient_name = read_patient_name(
-                        [os.path.join(upload_path, name) for name in files]
+                    patient_name = read_patient_name_from_bytes(
+                        [record.file_data for record in file_records]
                     )
                     # A concurrent rename must win over metadata recovery.
                     db.query(Dicom).filter(
@@ -679,27 +691,37 @@ def upload_dicom():
     user_id = g.user_id
 
     upload_id = str(uuid.uuid4())
-    upload_path = os.path.join(UPLOAD_FOLDER, upload_id)
-    os.makedirs(upload_path, exist_ok=True)
 
     saved_any = False
-    saved_paths = []
+    saved_files = []
+    filenames = set()
     for f in files:
         if f and allowed_file(f.filename):
             filename = secure_filename(f.filename)
-            f.save(os.path.join(upload_path, filename))
-            saved_paths.append(os.path.join(upload_path, filename))
+            if not filename or filename in filenames:
+                continue
+            file_data = f.read()
+            if not file_data:
+                continue
+            filenames.add(filename)
+            saved_files.append((filename, file_data))
             saved_any = True
 
     if not saved_any:
         return jsonify({"error": "No valid .dcm files uploaded"}), 400
     
     try:
-        patient_name = read_patient_name(saved_paths)
+        patient_name = read_patient_name_from_bytes(
+            [file_data for _, file_data in saved_files]
+        )
         with connect() as db:
             new_upload = Dicom(upload_id=upload_id, user_id=user_id, patient_name=patient_name)
             db.add(new_upload)
             db.flush()
+            db.add_all([
+                DicomFile(upload_id=upload_id, filename=filename, file_data=file_data)
+                for filename, file_data in saved_files
+            ])
         return jsonify({
             "message": "Files uploaded",
             "upload_id": upload_id,
@@ -1090,20 +1112,22 @@ def render_dicom(upload_id):
     if not safe_upload_id:
         return jsonify({"error": "Invalid upload ID"}), 400
 
-    # 2. Build the absolute base directory path securely
-    base_uploads = os.path.abspath(UPLOAD_FOLDER)
-    dicom_dir = os.path.abspath(os.path.join(base_uploads, safe_upload_id))
-
-    # 3. Strict Boundary Check: Proves to CodeQL the path cannot escape the uploads folder
-    if not dicom_dir.startswith(base_uploads):
-        return jsonify({"error": "Path traversal attempt detected"}), 403
-
-    if not os.path.exists(dicom_dir):
+    with connect() as db:
+        file_records = (
+            db.query(DicomFile)
+            .filter_by(upload_id=safe_upload_id)
+            .order_by(DicomFile.filename.asc())
+            .all()
+        )
+    if not file_records:
         return jsonify({"error": "Upload ID not found"}), 404
 
+    temp_dir = materialize_dicom_files(file_records)
+    dicom_dir = temp_dir.name
     try:
         volume, spacing = load_dicom_series_as_numpy(dicom_dir)
     except Exception as e:
+        temp_dir.cleanup()
         print("Failed to read DICOM series:", e)
         return jsonify({"error": f"Failed to read DICOM series: {e}"}), 500
     
@@ -1117,8 +1141,12 @@ def render_dicom(upload_id):
     writer.SetInputData(image_data)
     writer.Write()
 
-    # 4. Use Flask's safe send_from_directory instead of send_file
-    return send_from_directory(dicom_dir, output_filename, mimetype="application/octet-stream")
+    try:
+        with open(output_path, "rb") as rendered_file:
+            rendered_data = rendered_file.read()
+    finally:
+        temp_dir.cleanup()
+    return send_file(BytesIO(rendered_data), mimetype="application/octet-stream")
 
 @app.route("/api/render_dicom/<upload_id>/metadata", methods=["GET", "POST"])
 @require_session
@@ -1130,18 +1158,22 @@ def render_dicom_metadata(upload_id):
     if not safe_upload_id:
         return jsonify({"error": "Invalid upload ID"}), 400
     
-    base_uploads = os.path.abspath(UPLOAD_FOLDER)
-    dicom_dir = os.path.abspath(os.path.join(base_uploads, safe_upload_id))
-
-    if not dicom_dir.startswith(base_uploads):
-        return jsonify({"error": "Path traversal attempt detected"}), 403
-    
-    if not os.path.exists(dicom_dir):
+    with connect() as db:
+        file_records = (
+            db.query(DicomFile)
+            .filter_by(upload_id=safe_upload_id)
+            .order_by(DicomFile.filename.asc())
+            .all()
+        )
+    if not file_records:
         return jsonify({"error": "Upload ID not found"}), 404
-    
-    dicom_files = [f for f in os.listdir(dicom_dir) if f.lower().endswith(".dcm")]
+
+    temp_dir = materialize_dicom_files(file_records)
+    dicom_dir = temp_dir.name
+    dicom_files = [record.filename for record in file_records]
 
     if not dicom_files:
+        temp_dir.cleanup()
         return jsonify({"error": "No DICOM files found"}), 404
     
     try:
@@ -1243,6 +1275,8 @@ def render_dicom_metadata(upload_id):
     except Exception as e:
         print("Error extracting DICOM metadata:", e)
         return jsonify({"error": f"Failed to extract metadata: {str(e)}"}), 500
+    finally:
+        temp_dir.cleanup()
 
 
 
@@ -1254,30 +1288,40 @@ def download_dicom(upload_id):
     if not safe_upload_id:
         return jsonify({"error": "Invalid upload ID"}), 400
 
-    base_uploads = os.path.abspath(UPLOAD_FOLDER)
-    dicom_dir = os.path.abspath(os.path.join(base_uploads, safe_upload_id))
-
-    if not dicom_dir.startswith(base_uploads):
-        return jsonify({"error": "Path traversal attempt detected"}), 403
-
-    if not os.path.exists(dicom_dir):
+    with connect() as db:
+        file_records = (
+            db.query(DicomFile)
+            .filter_by(upload_id=safe_upload_id)
+            .order_by(DicomFile.filename.asc())
+            .all()
+        )
+    if not file_records:
         return jsonify({"error": "Upload ID not found"}), 404
 
+    temp_dir = materialize_dicom_files(file_records)
+    dicom_dir = temp_dir.name
     try:
         zip_filename = f"{safe_upload_id}.zip"
-        zip_path = os.path.join(base_uploads, zip_filename)
-
-        import zipfile
+        zip_path = os.path.join(temp_dir.name, zip_filename)
         with zipfile.ZipFile(zip_path, 'w') as zipf:
             for root, _, files in os.walk(dicom_dir):
                 for file in files:
+                    if file == zip_filename:
+                        continue
                     file_path = os.path.join(root, file)
                     arcname = os.path.relpath(file_path, dicom_dir)
                     zipf.write(file_path, arcname)
 
-        return send_file(zip_path, mimetype="application/zip", as_attachment=True, download_name=zip_filename)
+        with open(zip_path, "rb") as archive:
+            archive_data = archive.read()
+        temp_dir.cleanup()
+        return send_file(
+            BytesIO(archive_data), mimetype="application/zip", as_attachment=True,
+            download_name=zip_filename
+        )
     
     except Exception as e:
+        temp_dir.cleanup()
         print("Failed to create ZIP archive:", e)
         return jsonify({"error": f"Failed to create ZIP archive: {e}"}), 500
 
@@ -1286,24 +1330,16 @@ def download_dicom(upload_id):
 @require_session
 def list_sessions():
     try:
-        base_uploads = os.path.realpath(UPLOAD_FOLDER)
-        if not os.path.exists(base_uploads): 
-            return jsonify({"sessions": []}), 200
-
         with connect() as db:
-            owned_uploads = db.query(Dicom).filter_by(user_id=g.user_id).all()
-            sessions = []
-            for upload in owned_uploads:
-                upload_id = upload.upload_id
-                if not upload_id or upload_id != secure_filename(upload_id):
-                    continue
-                upload_path = os.path.realpath(os.path.join(base_uploads, upload_id))
-                if (
-                    upload_path != base_uploads
-                    and os.path.commonpath([base_uploads, upload_path]) == base_uploads
-                    and os.path.isdir(upload_path)
-                ):
-                    sessions.append(upload_id)
+            sessions = [
+                upload_id for (upload_id,) in (
+                    db.query(DicomFile.upload_id)
+                    .join(Dicom, Dicom.upload_id == DicomFile.upload_id)
+                    .filter(Dicom.user_id == g.user_id)
+                    .distinct()
+                    .all()
+                )
+            ]
         
         return jsonify({"sessions": sessions}), 200
     

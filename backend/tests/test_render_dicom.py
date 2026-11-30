@@ -5,6 +5,7 @@ Success path mocks DICOM load + VTK writer so no real VTK/DICOM is required.
 from unittest.mock import patch, MagicMock
 
 import numpy as np
+from models import DicomFile
 
 
 def test_render_invalid_upload_id(authenticated_client):
@@ -15,6 +16,7 @@ def test_render_invalid_upload_id(authenticated_client):
 
 
 def test_render_unknown_upload_id(authenticated_client, tmp_path):
+    authenticated_client.test_db.query.return_value.filter_by.return_value.order_by.return_value.all.return_value = []
     with patch("app.UPLOAD_FOLDER", str(tmp_path)):
         response = authenticated_client.get("/api/render_dicom/missing-upload-id")
 
@@ -27,8 +29,9 @@ def test_render_unknown_upload_id(authenticated_client, tmp_path):
 @patch("app.vtk")
 def test_render_success(mock_vtk, mock_load, mock_to_vtk, authenticated_client, tmp_path):
     upload_id = "abc123"
-    dicom_dir = tmp_path / upload_id
-    dicom_dir.mkdir()
+    authenticated_client.test_db.query.return_value.filter_by.return_value.order_by.return_value.all.return_value = [
+        DicomFile(upload_id=upload_id, filename="slice.dcm", file_data=b"fake-dicom")
+    ]
 
     volume = np.zeros((2, 4, 4), dtype=np.float32)
     spacing = (1.0, 1.0, 1.0)
@@ -36,10 +39,11 @@ def test_render_success(mock_vtk, mock_load, mock_to_vtk, authenticated_client, 
     mock_to_vtk.return_value = MagicMock()
 
     # Route writes volume.vti then send_from_directory; create the file on Write().
-    def _write_vti():
-        (dicom_dir / "volume.vti").write_bytes(b"fake-vti")
-
     writer = MagicMock()
+    def _write_vti():
+        output_path = writer.SetFileName.call_args.args[0]
+        with open(output_path, "wb") as output:
+            output.write(b"fake-vti")
     writer.Write.side_effect = _write_vti
     mock_vtk.vtkXMLImageDataWriter.return_value = writer
 

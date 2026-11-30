@@ -6,6 +6,7 @@ from sqlalchemy import Boolean
 from sqlalchemy import Float
 from sqlalchemy import Integer
 from sqlalchemy import JSON
+from sqlalchemy import LargeBinary
 from sqlalchemy import TIMESTAMP
 from sqlalchemy import func
 from sqlalchemy.orm import Mapped
@@ -75,10 +76,23 @@ class Dicom(Base):
     patient_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     upload_date: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
     user: Mapped["User"] = relationship("User", back_populates="dicom_uploads")
+    files: Mapped[List["DicomFile"]] = relationship(
+        "DicomFile", back_populates="upload", cascade="all, delete-orphan"
+    )
     labels: Mapped[List["Label"]] = relationship("Label", back_populates="scan", cascade="all, delete-orphan")
     history: Mapped["ScanHistory | None"] = relationship(
         "ScanHistory", back_populates="scan", cascade="all, delete-orphan", uselist=False
     )
+
+class DicomFile(Base):
+    """A DICOM slice stored in PostgreSQL instead of the service filesystem."""
+    __tablename__ = "dicom_files"
+    upload_id: Mapped[str] = mapped_column(
+        ForeignKey("dicom_uploads.upload_id", ondelete="CASCADE"), primary_key=True
+    )
+    filename: Mapped[str] = mapped_column(String(255), primary_key=True)
+    file_data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    upload: Mapped["Dicom"] = relationship("Dicom", back_populates="files")
 
 class Label(Base):
     __tablename__ = "labels"

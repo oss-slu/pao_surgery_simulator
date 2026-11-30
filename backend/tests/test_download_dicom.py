@@ -2,6 +2,7 @@
 from unittest.mock import patch
 import zipfile
 from io import BytesIO
+from models import DicomFile
 
 
 def test_download_invalid_upload_id(authenticated_client):
@@ -12,6 +13,7 @@ def test_download_invalid_upload_id(authenticated_client):
 
 
 def test_download_not_found(authenticated_client, tmp_path):
+    authenticated_client.test_db.query.return_value.filter_by.return_value.order_by.return_value.all.return_value = []
     with patch("app.UPLOAD_FOLDER", str(tmp_path)):
         response = authenticated_client.get("/api/download_dicom/missing-id")
 
@@ -21,9 +23,9 @@ def test_download_not_found(authenticated_client, tmp_path):
 
 def test_download_success_zip(authenticated_client, tmp_path):
     upload_id = "dl-ok"
-    dicom_dir = tmp_path / upload_id
-    dicom_dir.mkdir()
-    (dicom_dir / "slice.dcm").write_bytes(b"dummy-dicom")
+    authenticated_client.test_db.query.return_value.filter_by.return_value.order_by.return_value.all.return_value = [
+        DicomFile(upload_id=upload_id, filename="slice.dcm", file_data=b"dummy-dicom")
+    ]
 
     with patch("app.UPLOAD_FOLDER", str(tmp_path)):
         response = authenticated_client.get(f"/api/download_dicom/{upload_id}")
