@@ -51,10 +51,16 @@ jobs:
             echo "REACT_APP_API_BASE repository variable is required for deployed builds." >&2
             exit 1
           fi
+          if [ -z "${REACT_APP_GOOGLE_CLIENT_ID}" ]; then
+            echo "REACT_APP_GOOGLE_CLIENT_ID repository variable is required for deployed builds." >&2
+            exit 1
+          fi
           echo "REACT_APP_API_BASE=${REACT_APP_API_BASE}" >> "$GITHUB_ENV"
+          echo "REACT_APP_GOOGLE_CLIENT_ID=${REACT_APP_GOOGLE_CLIENT_ID}" >> "$GITHUB_ENV"
         env:
           PUBLIC_URL: ${{ vars.PUBLIC_URL }}
           REACT_APP_API_BASE: ${{ vars.REACT_APP_API_BASE }}
+          REACT_APP_GOOGLE_CLIENT_ID: ${{ vars.REACT_APP_GOOGLE_CLIENT_ID }}
 
       - name: Run frontend tests
         run: npm run test:ci
