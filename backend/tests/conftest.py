@@ -63,5 +63,4 @@ def authenticated_client(monkeypatch):
     monkeypatch.setattr(routes, "connect", test_connect)
     app.config["TESTING"] = True
     with app.test_client() as test_client:
-        test_client.test_db = db
         yield test_client

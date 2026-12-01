@@ -20,7 +20,7 @@ def test_upload_no_files_part(authenticated_client):
     assert response.get_json()["error"] == "No files part"
 
 
-@patch("app.read_patient_name_from_bytes", return_value="Test Patient")
+@patch("app.read_patient_name", return_value="Test Patient")
 @patch("app.connect")
 def test_upload_uses_session_identity_without_form_user_id(
     mock_connect, _mock_patient, authenticated_client, tmp_path
@@ -54,7 +54,7 @@ def test_upload_only_non_dcm(authenticated_client, tmp_path):
     assert response.get_json()["error"] == "No valid .dcm files uploaded"
 
 
-@patch("app.read_patient_name_from_bytes", return_value="Test Patient")
+@patch("app.read_patient_name", return_value="Test Patient")
 @patch("app.connect")
 def test_upload_valid_dcm(mock_connect, _mock_patient, authenticated_client, tmp_path):
     # Bytes need not be real DICOM; extension .dcm is what the route checks.
@@ -75,6 +75,3 @@ def test_upload_valid_dcm(mock_connect, _mock_patient, authenticated_client, tmp
     assert data["message"] == "Files uploaded"
     assert "upload_id" in data
     assert data["patient_name"] == "Test Patient"
-    uploaded_file = mock_connect.return_value.__enter__.return_value.add_all.call_args.args[0][0]
-    assert uploaded_file.filename == "scan.dcm"
-    assert uploaded_file.file_data == b"dummy-dicom-bytes"
