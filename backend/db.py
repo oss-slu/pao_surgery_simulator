@@ -13,10 +13,7 @@ engine = create_engine(f"postgresql://{params['user']}:{params['password']}@{par
                        pool_timeout=30,
                        pool_recycle=1800)
 
-# Routes may materialize database-backed DICOM rows after leaving the
-# connection context. Keep loaded scalar values available after commit; the
-# rows are still detached/closed when the context exits and are not refreshed.
-Session = sessionmaker(autoflush=False, bind=engine, expire_on_commit=False)
+Session = sessionmaker(autoflush=False, bind=engine)
 
 @contextmanager
 def connect():

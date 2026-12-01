@@ -4,7 +4,6 @@ import math
 import tempfile
 import zipfile
 from io import BytesIO
-from urllib.parse import urlsplit
 from functools import wraps
 from types import SimpleNamespace
 import uuid
@@ -46,52 +45,7 @@ def _require_secret_key():
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = _require_secret_key()
-
-def _origin_from_url(value):
-    parsed = urlsplit((value or "").strip())
-    if parsed.scheme and parsed.netloc:
-        return f"{parsed.scheme}://{parsed.netloc}"
-    return ""
-
-ALLOWED_CORS_ORIGINS = {
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "https://oss-slu.github.io",
-}
-configured_frontend_origin = _origin_from_url(os.getenv("FRONTEND_URL"))
-if configured_frontend_origin:
-    ALLOWED_CORS_ORIGINS.add(configured_frontend_origin)
-ALLOWED_CORS_ORIGINS.update(
-    origin.strip().rstrip("/")
-    for origin in os.getenv("CORS_ORIGINS", "").split(",")
-    if origin.strip()
-)
-
-CORS(
-    app,
-    resources={r"/api/*": {
-        "origins": sorted(ALLOWED_CORS_ORIGINS),
-        "allow_headers": ["Content-Type", "Authorization"],
-        "methods": ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"],
-    }},
-)
-
-@app.after_request
-def ensure_cors_headers(response):
-    """Keep CORS headers on early auth/error responses as well as successes."""
-    origin = request.headers.get("Origin", "").rstrip("/")
-    if origin in ALLOWED_CORS_ORIGINS and "Access-Control-Allow-Origin" not in response.headers:
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers.add("Vary", "Origin")
-    if request.method == "OPTIONS" and origin in ALLOWED_CORS_ORIGINS:
-        response.headers.setdefault(
-            "Access-Control-Allow-Headers", "Content-Type, Authorization"
-        )
-        response.headers.setdefault(
-            "Access-Control-Allow-Methods",
-            "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT",
-        )
-    return response
+CORS(app)
 
 # Initialize database on startup
 print("Initializing Database...")
