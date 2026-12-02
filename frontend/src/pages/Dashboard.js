@@ -22,6 +22,7 @@ function Dashboard() {
     const [showUpload, setShowUpload] = useState(false);
     const [username, setUsername] = useState("User"); /* Changed to fix the white screen issue */
     const [scans, setScans] = useState([]);
+    const [searchQuery, setSearchQuery] = useState("");
     const [loadingScans, setLoadingScans] = useState(true);
     const [scansError, setScansError] = useState("");
 
@@ -129,6 +130,14 @@ function Dashboard() {
     /* Removed to fix the white screen issue */
     //if (!username) return null; // still resolving auth
 
+    const normalizedQuery = searchQuery.trim().toLowerCase();
+    const filteredScans = normalizedQuery
+        ? scans.filter((scan) =>
+            (scan.patientName || "").toLowerCase().includes(normalizedQuery) ||
+            String(scan.id || "").toLowerCase().includes(normalizedQuery)
+        )
+        : scans;
+
     return (
         <div className="app-shell">
             <Sidebar
@@ -161,13 +170,46 @@ function Dashboard() {
                         <p className="welcome-text" id="patient-scans-description">
                             This table lists all the scans you have previously uploaded. Click on a patient's name to edit it if needed.
                         </p>
+                        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.75rem", flexWrap: "wrap" }}>
+                            <input
+                                type="search"
+                                aria-label="Search patients"
+                                placeholder="Search by patient name or upload ID..."
+                                value={searchQuery}
+                                onChange={(e) => setSearchQuery(e.target.value)}
+                                style={{
+                                    flex: "1 1 240px",
+                                    maxWidth: "360px",
+                                    padding: "0.5rem 0.75rem",
+                                    borderRadius: "6px",
+                                    border: "1px solid #d1d5db",
+                                    fontSize: "0.95rem",
+                                }}
+                            />
+                            {searchQuery && (
+                                <button
+                                    type="button"
+                                    className="primary-btn"
+                                    aria-label="Clear search"
+                                    onClick={() => setSearchQuery("")}
+                                >
+                                    Clear
+                                </button>
+                            )}
+                        </div>
                         {loadingScans ? (
                             <p role="status">Loading saved scans...</p>
                         ) : scansError ? (
                             <p role="alert">{scansError}</p>
                         ) : (
                             <p role="status"><strong>
-                                {scans.length === 0 ? "No patient scans found. Click 'New Patient Scan' to begin." : `${scans.length} scans`}
+                                {scans.length === 0
+                                    ? "No patient scans found. Click 'New Patient Scan' to begin."
+                                    : normalizedQuery && filteredScans.length === 0
+                                        ? "No matching patients found."
+                                        : normalizedQuery
+                                            ? `${filteredScans.length} of ${scans.length} scans`
+                                            : `${scans.length} scans`}
                             </strong></p>
                         )}
                         <div style={{ overflowX: "auto" }}>
@@ -185,7 +227,14 @@ function Dashboard() {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {scans.map((scan) => (
+                                    {normalizedQuery && filteredScans.length === 0 ? (
+                                        <tr>
+                                            <td colSpan={4} style={{ ...cellStyle, textAlign: "center", color: "#6b7280" }}>
+                                                No matching patients found.
+                                            </td>
+                                        </tr>
+                                    ) : (
+                                        filteredScans.map((scan) => (
                                         <tr key={scan.id}>
                                             <th scope="row" style={cellStyle}>
                                                 <span style={{ overflowWrap: "anywhere" }}>{scan.id}</span>
@@ -221,7 +270,8 @@ function Dashboard() {
                                                 </button>
                                             </td>
                                         </tr>
-                                    ))}
+                                        ))
+                                    )}
                                 </tbody>
                             </table>
                         </div>
