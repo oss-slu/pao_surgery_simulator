@@ -307,3 +307,35 @@ test('shows retry after history save failure and reloads on revision conflict', 
     'History conflict — reloaded from server.'
   );
 });
+
+test('filters saved patient scans with the search bar and shows empty state', async () => {
+  const user = userEvent.setup();
+  seedAuthStorage({ userId: '9', userName: 'surgeon' });
+  global.fetch = jest.fn().mockResolvedValue({
+    ok: true,
+    json: async () => [
+      { upload_id: 'scan-1', patient_name: 'Alice Smith', added_at: '2026-01-01T00:00:00Z', files: ['a.dcm'] },
+      { upload_id: 'scan-2', patient_name: 'Bob Jones', added_at: '2026-01-02T00:00:00Z', files: ['b.dcm'] },
+    ],
+  });
+
+  renderWithRouter(<DashboardAndViewerRoutes />, { route: '/dashboard' });
+
+  expect(await screen.findByRole('button', { name: 'Open scan scan-1' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Open scan scan-2' })).toBeInTheDocument();
+
+  const searchInput = screen.getByRole('searchbox', { name: 'Search patients' });
+  await user.type(searchInput, 'alice');
+
+  expect(screen.getByRole('button', { name: 'Open scan scan-1' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Open scan scan-2' })).not.toBeInTheDocument();
+
+  await user.clear(searchInput);
+  await user.type(searchInput, 'nonexistent');
+  expect(screen.queryByRole('button', { name: 'Open scan scan-1' })).not.toBeInTheDocument();
+  expect(screen.getAllByText('No matching patients found.').length).toBeGreaterThan(0);
+
+  await user.click(screen.getByRole('button', { name: 'Clear search' }));
+  expect(screen.getByRole('button', { name: 'Open scan scan-1' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Open scan scan-2' })).toBeInTheDocument();
+});
