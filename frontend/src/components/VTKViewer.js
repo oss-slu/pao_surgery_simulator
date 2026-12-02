@@ -1286,7 +1286,7 @@ function VTKViewer({
 
         <canvas
           ref={drawingCanvasRef}
-          aria-hidden="true"
+          role="presentation"
           style={{
             position: 'absolute',
             inset: 0,

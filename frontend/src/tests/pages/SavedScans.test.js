@@ -185,7 +185,9 @@ test('redirects to the full-page viewer and starts rendering after upload', asyn
   await user.upload(input, new File(['DICOM'], 'slice.dcm', { type: 'application/dicom' }));
   await user.click(screen.getByRole('button', { name: 'Upload' }));
 
-  expect(await screen.findByTestId('current-path')).toHaveTextContent('/viewer/new-scan-7');
+  await waitFor(() => {
+    expect(screen.getByTestId('current-path')).toHaveTextContent('/viewer/new-scan-7');
+  });
   expect(await screen.findByTestId('vtk-model-url')).toHaveTextContent(
     `${API_BASE}/api/render_dicom/new-scan-7`
   );

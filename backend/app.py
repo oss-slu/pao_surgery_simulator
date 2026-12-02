@@ -4,6 +4,7 @@ import math
 from functools import wraps
 from types import SimpleNamespace
 import uuid
+from urllib.parse import urlsplit
 import pydicom 
 import numpy as np 
 import vtk 
@@ -42,7 +43,33 @@ def _require_secret_key():
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = _require_secret_key()
-CORS(app)
+
+frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:3000").strip()
+frontend_url_parts = urlsplit(frontend_url)
+if (
+    frontend_url_parts.scheme not in {"http", "https"}
+    or not frontend_url_parts.hostname
+    or frontend_url_parts.username
+    or frontend_url_parts.password
+):
+    raise RuntimeError("FRONTEND_URL must be an absolute HTTP(S) frontend URL.")
+
+try:
+    frontend_port = frontend_url_parts.port
+except ValueError as error:
+    raise RuntimeError("FRONTEND_URL must contain a valid port.") from error
+
+frontend_host = frontend_url_parts.hostname
+if ":" in frontend_host:
+    frontend_host = f"[{frontend_host}]"
+if frontend_port is not None and not (
+    (frontend_url_parts.scheme == "http" and frontend_port == 80)
+    or (frontend_url_parts.scheme == "https" and frontend_port == 443)
+):
+    frontend_host = f"{frontend_host}:{frontend_port}"
+FRONTEND_ORIGIN = f"{frontend_url_parts.scheme}://{frontend_host}"
+
+CORS(app, resources={r"/api/*": {"origins": [FRONTEND_ORIGIN]}})
 
 # Initialize database on startup
 print("Initializing Database...")
