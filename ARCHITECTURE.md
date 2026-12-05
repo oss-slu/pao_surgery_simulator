@@ -2,7 +2,7 @@
 
 ## Overview
 
-PAO Surgery Simulator is a browser-based medical imaging application. Its current workflows support account creation with email verification, authenticated DICOM uploads, scan organization and download, DICOM-to-VTI conversion, and a browser-based 3D volume viewer.
+PAO Surgery Simulator is a browser-based medical imaging application. Its current workflows support account creation with email verification, optional Google sign-in, authenticated DICOM uploads, scan organization and download, DICOM-to-VTI conversion, and an interactive 3D viewer with model labels, markers, cutting, and persisted undo/redo history.
 
 The visual summary and component view are maintained in the [architecture diagrams](.github/modernize/assessment/engines/facts/architecture-diagram.md). This document describes the implementation details behind those diagrams and calls out current limitations rather than treating planned capabilities as implemented.
 
@@ -11,11 +11,12 @@ The visual summary and component view are maintained in the [architecture diagra
 | Area | Technology | Version / configuration | Role |
 |---|---|---|---|
 | Frontend | React, React Router | React 18.2; Router 7.x | Single-page interface and navigation |
-| 3D display | VTK.js | 36.x | Reads VTI data and renders a WebGL volume |
+| 3D display and editing | VTK.js | 36.12.x | Reads VTI data, renders WebGL volume, supports interaction tools |
 | Frontend requests | Fetch API | Browser built-in | Account calls and shared authenticated scan transport |
 | Backend API | Flask, Flask-CORS | Flask 3.1.3 | REST endpoints and cross-origin API access |
 | Image handling | pydicom, VTK, NumPy | pydicom 2.4.5; VTK 9.6.2; NumPy 2.5.2 | Reads DICOM series and creates VTI volumes |
-| Persistence | SQLAlchemy, PostgreSQL | SQLAlchemy 2.0.52; PostgreSQL 14 in Compose | Relational records and login sessions |
+| Persistence | SQLAlchemy, PostgreSQL | SQLAlchemy 2.0.52; PostgreSQL 14 in Compose | Relational records, login sessions, and edit history |
+| Google authentication | Google Identity Services, `google-auth` | Browser GIS; google-auth 2.40.3 | Obtains and verifies Google ID tokens |
 | Email | `mailer.py` | Console by default; SMTP configurable | Sends account verification email |
 | Containers | Docker Compose | Compose file format 3.8 | Defines frontend, backend, and database services |
 
@@ -23,7 +24,7 @@ The backend runtime is PostgreSQL-only: `backend/db.py` constructs a PostgreSQL 
 
 ## System Structure
 
-The React application talks to one Flask API. The API separates requests into account/session behavior and scan behavior within the same Flask process. SQLAlchemy persists users, sessions, scans, and labels in PostgreSQL; uploaded DICOM series and generated VTI files live in the backend upload directory. Optional SMTP is used only for email delivery.
+The React application talks to one Flask API. The API separates requests into account/session behavior, scan operations, DICOM processing, and scan-history persistence within the same Flask process. SQLAlchemy persists users, sessions, scans, labels, and scan edit histories in PostgreSQL; uploaded DICOM series and generated VTI files live in the backend upload directory. Google Identity Services provides browser sign-in credentials that the backend verifies; optional SMTP is used for email delivery.
 
 See the [application architecture diagram](.github/modernize/assessment/engines/facts/architecture-diagram.md#application-architecture) for the high-level request and data flow, and the [component relationships diagram](.github/modernize/assessment/engines/facts/architecture-diagram.md#component-relationships) for frontend, API, guard, and data-access interactions.
 
@@ -38,7 +39,9 @@ See the [application architecture diagram](.github/modernize/assessment/engines/
 | `/viewer/:uploadId` | `Viewer` | Protected | Requests scan data and displays the volume with `VTKViewer` |
 | Other paths | Redirect | Public | Redirects to `/login` |
 
-`ProtectedRoute` checks for a session token before showing protected pages. `sessionApi.js` manages browser session state, expiration and renewal, authenticated scan requests, and logout. Login/session identifiers (`user_id`, `user_name`) are also kept in local storage for frontend display and coordination; the backend uses the session token, not those values, as the authentication authority. Session tokens are submitted in protected request bodies or multipart metadata; GET requests can use the session cookie.
+`ProtectedRoute` checks for a session token before showing protected pages. `sessionApi.js` manages browser session state, expiration and renewal, authenticated scan requests, and logout. Account display values (`user_id`, `user_name`) are also kept in local storage; the backend uses the session token, not those values, as the authentication authority. The session token and expiry are stored in browser cookies, submitted in protected request bodies or multipart metadata, and may be sent as a cookie for GET requests.
+
+The login and signup states offer email/password and optional Google sign-in. `GoogleContinueButton` loads Google's Identity Services browser script; `googleAuth.js` exchanges its ID-token credential with the Flask API and stores the returned application session. The VTK viewer supplies navigation, cutting, marker drawing, and an in-model label editor. `editHistory.js` handles undo/redo state, while `historyApi.js` loads and saves scan-specific actions. Label edits and cuts are persisted in the edit history; marker strokes are persisted there and can also be uploaded to the existing label endpoint as marker records.
 
 ### Backend responsibilities
 
@@ -50,16 +53,17 @@ See the [application architecture diagram](.github/modernize/assessment/engines/
 - **`login_sessions`** stores a hash of the session token, session identifier, user reference, issue/expiry timestamps, and revocation status. The token lifetime is one hour.
 - **`dicom_uploads`** stores a scan UUID, owner, optional patient name, and upload timestamp.
 - **`labels`** stores a scan reference, label name/description, 3D coordinates, optional anatomy/scan identifiers, and visibility.
+- **`scan_histories`** stores one JSON edit-action history per scan with a cursor, revision, and update timestamp. Revisions support optimistic concurrency when saving edits.
 - **`patients`, `images`, and `patient_scans`** remain in the ORM model as legacy data structures; the current scan workflow uses `dicom_uploads`.
 - **Filesystem assets** are stored under `backend/uploads/<upload_id>/`, including source `.dcm` files and generated `volume.vti` files.
 
 ## Account and Session Flow
 
-1. Signup submits account details to `POST /api/signup`. The backend validates input, hashes the password, creates an unverified user, and sends a verification message.
+1. Signup submits account details to `POST /api/signup`. The backend validates input, hashes the password, creates an unverified user, and attempts to send a verification message. If delivery fails, the account remains created and the user can request another message.
 2. Verification links open `/verify?token=...`; the frontend posts the token to `POST /api/verify_email`. Verification tokens expire after 24 hours. `POST /api/resend_verification` supports requesting another message.
 3. `POST /api/login` checks the password and requires the account to be verified. Google-only accounts (null password) cannot use password login. A successful login creates a database-backed one-hour session.
-4. `POST /api/auth/google` verifies a Google Identity Services ID token (`google-auth`), finds or creates the user by `google_sub`, and issues the same session response shape as login. Email is never used alone to merge accounts; matching an existing password account yields `ACCOUNT_CONFLICT`. Auto-verification applies only when Google is authoritative for the email (Gmail / verified Workspace `hd`); otherwise the existing email-verification workflow is used.
-5. Protected requests submit the session token. The frontend transport refreshes sessions near expiration and supports logout; the backend validates the session record on protected operations.
+4. `POST /api/auth/google` verifies a Google Identity Services ID token using `google-auth`, finds or creates the user by `google_sub`, and issues the same session response shape as password login. Email is never used alone to merge accounts; matching an existing account yields `ACCOUNT_CONFLICT`. Auto-verification applies only when Google is authoritative for the email (verified Gmail or Google Workspace); otherwise the existing email-verification workflow is used. Account linking is not implemented.
+5. Protected requests submit the application session token. The frontend transport refreshes sessions near expiration and supports logout; the backend validates the session record on protected operations.
 
 Operator setup for Google Cloud clients and env vars: [docs/google-authentication.md](docs/google-authentication.md).
 
@@ -70,16 +74,19 @@ Email delivery defaults to console output. SMTP delivery requires mail settings 
 1. The dashboard sends DICOM files to `POST /api/upload_dicom`. The backend derives the owner from the validated session, saves accepted `.dcm` files under a new UUID directory, extracts a patient name where possible, and stores the upload record.
 2. The dashboard requests `GET /api/users/<user_id>/scans` for the authenticated user's scans. Scan-specific operations use both session validation and an ownership check before reaching records or files.
 3. The viewer requests `GET /api/render_dicom/<upload_id>`. The backend reads and sorts the DICOM slices, constructs a NumPy volume and VTK image, writes `volume.vti`, and returns the generated file. The current implementation performs conversion when the render endpoint is called; it does not first reuse an existing VTI as a cache.
-4. `VTKViewer` parses the returned VTI data and renders it using VTK.js/WebGL. The backend also exposes a DICOM metadata endpoint. The viewer's current UI sends a demo label through the label API.
-5. Download requests create a ZIP archive from the scan's DICOM files and return it to the client.
+4. `VTKViewer` parses the returned VTI data and renders it using VTK.js/WebGL. The viewer loads existing edit history and replays its actions; edits are debounced and persisted with revision checks. The DICOM metadata endpoint is available to clients.
+5. Users can add/edit model labels, draw markers, and apply cuts. The undo/redo stack covers these edit actions; marker records are uploaded through the label API, while the history JSON is saved in `scan_histories`.
+6. Download requests create a ZIP archive from the scan's DICOM files and return it to the client.
 
 ### Current annotation scope
 
-The backend supports creating, listing, and toggling label visibility through `/api/scans/<scan_id>/labels` endpoints. The current viewer UI is not a full annotation editor: it has a demo-label action and displays the returned label information, rather than implementing complete spatial placement, editing, and management of anatomical annotations.
+The viewer now provides interactive labels and edit tools. Model labels can be created and edited in 3D space; marker strokes can be uploaded as label records; and cuts, markers, and label edits are represented in persisted edit history for undo/redo. The label API still supports creating, listing, and toggling visibility. Marker history and individual marker records are stored through separate mechanisms.
+
+History updates are debounced by the frontend and saved with the current revision. The backend validates supported action shapes and finite coordinates, caps a history at 500 actions and each marker stroke's points/markers at 10,000, and returns `409 REVISION_CONFLICT` when the submitted revision is stale. The viewer reloads the server history on conflict and offers a retry after other save failures. Cut actions are replayed against the generated volume in the browser; the source DICOM series is not rewritten.
 
 ## API Surface
 
-All API paths below are implemented in `backend/app.py`. Except for account and health operations, scan operations require a valid session; scan-specific file and label endpoints also enforce scan ownership.
+All API paths below are implemented in `backend/app.py`. Except for account and health operations, scan operations require a valid session. Endpoints that address a specific scan enforce ownership; the scan-list endpoint constrains the requested user ID to the authenticated session.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
@@ -96,6 +103,9 @@ All API paths below are implemented in `backend/app.py`. Except for account and 
 | `POST`, `GET` | `/api/scans/<scan_id>/labels` | Create or list labels |
 | `POST` | `/api/scans/<scan_id>/labels/list` | Compatibility route for listing labels |
 | `PATCH` | `/api/scans/<scan_id>/labels/<label_id>/toggle` | Toggle label visibility |
+| `GET` | `/api/scans/<scan_id>/history` | Read a scan's edit history |
+| `POST` | `/api/scans/<scan_id>/history/list` | Compatibility route for reading edit history |
+| `PUT` | `/api/scans/<scan_id>/history` | Save edit history using revision-based conflict detection |
 | `GET`, `POST` | `/api/render_dicom/<upload_id>` | Generate and return a VTI volume |
 | `GET`, `POST` | `/api/render_dicom/<upload_id>/metadata` | Read DICOM metadata |
 | `GET`, `POST` | `/api/download_dicom/<upload_id>` | Download the scan's DICOM files as ZIP |
@@ -105,9 +115,10 @@ All API paths below are implemented in `backend/app.py`. Except for account and 
 ## Security and Error Boundaries
 
 - Protected requests are validated against database-backed session records; expired and revoked sessions are rejected.
-- Scan-specific operations verify that the authenticated user owns the scan before accessing its metadata, labels, or files.
+- Operations addressed to a specific scan verify that the authenticated user owns it before accessing its metadata, labels, history, or files. The list endpoint requires the requested user ID to match the session.
 - Passwords are hashed using Werkzeug. Verification links use signed, time-limited tokens.
 - Google ID tokens are verified server-side (signature, audience, issuer, expiry) and are not stored. Frontend profile fields are never treated as proof of identity.
+- Google accounts are keyed by the provider's `sub` claim. The system does not automatically link accounts by matching email.
 - Uploaded filenames are sanitized and restricted to `.dcm`. Scan paths are checked against the upload directory boundary.
 - Flask-CORS permits frontend/backend cross-origin calls. The allowed origins are not narrowed in the current application configuration.
 - The backend requires `SECRET_KEY` at startup. Keep it and database credentials in environment/deployment secrets rather than source control.
